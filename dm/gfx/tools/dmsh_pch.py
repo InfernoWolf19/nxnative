@@ -14,6 +14,9 @@ WRITTEN = ('texture2d', 'texture2d_array', 'texture3d')
 CLASSES = ([f'metal::{k}<float, metal::access::sample, metal::memory_coherence_{c}>' for k in SAMPLED for c in ('threadgroup', 'device')] +
            [f'metal::{k}<float, metal::access::write, metal::memory_coherence_threadgroup>' for k in WRITTEN])   # what shaders of eight games instantiated (-ftime-trace): float, sampled or written
 HEADER = '#include <metal_stdlib>\n#include <simd/simd.h>\n' + ''.join(f'static_assert(sizeof({c}) > 0);\n' for c in CLASSES)
+CLASSES_MSL30 = ([f'metal::{k}<float, metal::access::sample>' for k in SAMPLED] +
+                 [f'metal::{k}<float, metal::access::write>' for k in WRITTEN])
+HEADER_MSL30 = '#include <metal_stdlib>\n#include <simd/simd.h>\n' + ''.join(f'static_assert(sizeof({c}) > 0);\n' for c in CLASSES_MSL30)
 PROBE = '''#include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -72,7 +75,8 @@ def make(metal):
     d = tempfile.mkdtemp(prefix='pch_', dir=os.environ.get('WORK'))   # not dmsh_*: that is the build's own temporary folder, which the NSP script's progress looks for
     atexit.register(shutil.rmtree, d, ignore_errors=True)
     h, pch, src = os.path.join(d, 'prefix.h'), os.path.join(d, 'prefix.pch'), os.path.join(d, 'probe.metal')
-    with open(h, 'w') as f: f.write(HEADER)
+    msl30 = any(a.startswith(('-mios-version-min=16.', '-mios-version-min=17.')) for a in metal)
+    with open(h, 'w') as f: f.write(HEADER_MSL30 if msl30 else HEADER)
     with open(src, 'w') as f: f.write(PROBE)
     r = spawn_run([*(a for a in metal if a != '-c'), '-x', 'metal-header', h, '-o', pch], capture_output=True, text=True)
     if r.returncode: return None, f'it does not build: {r.stderr.strip()[:200]}'

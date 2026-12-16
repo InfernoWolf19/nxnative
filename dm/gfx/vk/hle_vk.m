@@ -1229,7 +1229,7 @@ VKB(vkCreateSampler, VkResult, VkDevice d, const VkSamplerCreateInfo *ci, const 
                          ci->borderColor >= VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK ? MTLSamplerBorderColorOpaqueBlack : MTLSamplerBorderColorTransparentBlack;
         sd.lodMinClamp = ci->minLod; sd.lodMaxClamp = ci->maxLod;
         sd.normalizedCoordinates = !ci->unnormalizedCoordinates;
-        sd.lodBias = fminf(fmaxf(ci->mipLodBias, -15), 15);   // Metal 26's sampler bias; the device reports maxSamplerLodBias 15
+        if (@available(iOS 26.0, macOS 26.0, *)) sd.lodBias = fminf(fmaxf(ci->mipLodBias, -15), 15);   // Metal 26's sampler bias; the device reports maxSamplerLodBias 15
         VkSampler s = zalloc(sizeof *s); s->ref = [VkSamplerMetal new]; s->ref.descriptor = [sd copy];
         s->s = [g_dev newSamplerStateWithDescriptor:sd]; s->ref.state = s->s;
         if (!s->s) LOG("[vk] [RED] cannot create the sampler");
@@ -1787,7 +1787,9 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
             if (slot < 0) { LOG("[vk] [RED] pipeline %s has no free Metal buffer slot for vertex input %u", keys, b->binding); return p; }
             buffer_used |= 1u << slot; p->vb_slot[b->binding] = (uint8_t)slot; p->vb_stride[b->binding] = b->stride;
             MTLVertexBufferLayoutDescriptor *l = vd.layouts[slot];
-            if (p->eds & EDS_STRIDE) {
+            int dyn_stride = 0;
+            if (@available(iOS 17.0, macOS 14.0, *)) dyn_stride = (p->eds & EDS_STRIDE) != 0;
+            if (dyn_stride) {
                 l.stride = MTLBufferLayoutStrideDynamic;
                 l.stepFunction = b->inputRate == VK_VERTEX_INPUT_RATE_INSTANCE ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
                 l.stepRate = 1;
@@ -2490,7 +2492,7 @@ static void begin_rp(rs_t *s, const c_brp *c) {
     if (!rp->ncol && rp->depth < 0) { d.renderTargetWidth = fb->w; d.renderTargetHeight = fb->h; d.defaultRasterSampleCount = 1; }
     if (s->sq->vis) {
         d.visibilityResultBuffer = s->sq->vis;
-        d.visibilityResultType = MTLVisibilityResultTypeAccumulate;   // Reset clears earlier encoders' slots too; the submit initialized this buffer to zero
+        if (@available(iOS 26.0, macOS 26.0, *)) d.visibilityResultType = MTLVisibilityResultTypeAccumulate;   // Reset clears earlier encoders' slots too; the submit initialized this buffer to zero
     }
     s->rpd = d; s->rt_w = w; s->rt_h = h; s->rt_layers = fb->layers;
     if (npclear) {
@@ -2738,11 +2740,11 @@ static int pre_draw(rs_t *s) {
     }
     if (dbk == DBND_TEST && mtl_depth_bounds_hw()) {
         if (!s->db_live || s->db_cur[0] != dbb[0] || s->db_cur[1] != dbb[1]) {
-            [re setDepthTestMinBound:dbb[0] maxBound:dbb[1]];
+            if (@available(iOS 26.0, macOS 26.0, *)) [re setDepthTestMinBound:dbb[0] maxBound:dbb[1]];
             s->db_cur[0] = dbb[0]; s->db_cur[1] = dbb[1]; s->db_live = 1;
         }
     } else if (s->db_live) {
-        [re setDepthTestMinBound:0 maxBound:1];
+        if (@available(iOS 26.0, macOS 26.0, *)) [re setDepthTestMinBound:0 maxBound:1];
         s->db_live = 0;
     }
     if (s->s_dirty) {   // dynamic stencil reference and cached MTLDepthStencilState (stencil masks + VK_EXT_extended_dynamic_state depth/stencil)
@@ -2778,9 +2780,13 @@ static int pre_draw(rs_t *s) {
     for (uint32_t i = 0; i < 14; i++)
         if (p->vb_mask >> i & 1) {
             VkBuffer b = s->vb[i]; if (!b || !b->mem) { RED1("vertex buffer %u not bound", i); return 0; }
-            if (p->eds & EDS_STRIDE) {
-                NSUInteger stride = (s->vb_smask >> i & 1) ? (NSUInteger)s->vbs[i] : p->vb_stride[i];
-                [re setVertexBuffer:mem_buf(b->mem) offset:b->off + s->vbo[i] attributeStride:stride atIndex:p->vb_slot[i]];
+            if (@available(iOS 17.0, macOS 14.0, *)) {
+                if (p->eds & EDS_STRIDE) {
+                    NSUInteger stride = (s->vb_smask >> i & 1) ? (NSUInteger)s->vbs[i] : p->vb_stride[i];
+                    [re setVertexBuffer:mem_buf(b->mem) offset:b->off + s->vbo[i] attributeStride:stride atIndex:p->vb_slot[i]];
+                } else {
+                    [re setVertexBuffer:mem_buf(b->mem) offset:b->off + s->vbo[i] atIndex:p->vb_slot[i]];
+                }
             } else {
                 [re setVertexBuffer:mem_buf(b->mem) offset:b->off + s->vbo[i] atIndex:p->vb_slot[i]];
             }
@@ -2825,9 +2831,11 @@ static void tess_draw(rs_t *s, uint32_t count, uint32_t instances, uint32_t firs
     [s->ce setBuffer:g_tess_scratch offset:0 atIndex:28];
     for (uint32_t i = 0; i < 14; i++) if (p->vb_mask >> i & 1) {
         VkBuffer b = s->vb[i];
-        if (p->eds & EDS_STRIDE) {
-            NSUInteger stride = s->vb_smask >> i & 1 ? s->vbs[i] : p->vb_stride[i];
-            [s->ce setBuffer:mem_buf(b->mem) offset:b->off + s->vbo[i] attributeStride:stride atIndex:p->vb_slot[i]];
+        if (@available(iOS 17.0, macOS 14.0, *)) {
+            if (p->eds & EDS_STRIDE) {
+                NSUInteger stride = s->vb_smask >> i & 1 ? s->vbs[i] : p->vb_stride[i];
+                [s->ce setBuffer:mem_buf(b->mem) offset:b->off + s->vbo[i] attributeStride:stride atIndex:p->vb_slot[i]];
+            } else [s->ce setBuffer:mem_buf(b->mem) offset:b->off + s->vbo[i] atIndex:p->vb_slot[i]];
         } else [s->ce setBuffer:mem_buf(b->mem) offset:b->off + s->vbo[i] atIndex:p->vb_slot[i]];
     }
     if (indexed) [s->ce setBuffer:mem_buf(s->ib->mem) offset:s->ib->off + s->ibo + (VkDeviceSize)first * s->isz atIndex:30];

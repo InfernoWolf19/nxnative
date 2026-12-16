@@ -17,10 +17,14 @@ SIGNING = SCRIPT[SCRIPT.index('# The entitlements of an unsigned IPA'):SCRIPT.in
 CAN_SIGN = sys.platform == 'darwin' and shutil.which('codesign') and shutil.which('cc')
 CUSTOM = {'com.apple.developer.kernel.extended-virtual-addressing': True}
 DEFAULT = {'com.apple.developer.kernel.increased-memory-limit': True}
+TROLLSTORE = {
+    'com.apple.developer.kernel.increased-memory-limit': True,
+    'com.apple.developer.kernel.extended-virtual-addressing': True,
+}
 
 
 class EntitlementsTests(unittest.TestCase):
-    def stage(self, prepare, kind):
+    def stage(self, prepare, kind, trollstore=False):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             caller = root / "caller's $ directory `literal`"
@@ -37,6 +41,8 @@ class EntitlementsTests(unittest.TestCase):
             for folder in (ios, project):
                 (folder / custom.name).write_bytes(plistlib.dumps({'wrong-file': True}))
             env = {k: v for k, v in os.environ.items() if not k.startswith('DM_')}
+            if trollstore:
+                env['DM_TROLLSTORE'] = '1'
             env.update(PREPARE_XCODE='YES' if prepare else 'NO', W=str(root), GAME='fixture',
                        DM_DISPLAY_NAME='Fixture', DM_XCODE_PROJECT_DIR=str(project), APP=str(app), O=str(package))
             if kind == 'relative':
@@ -65,7 +71,7 @@ class EntitlementsTests(unittest.TestCase):
                 return
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             entitlements = (project / 'Gen' if prepare else package) / 'DmIOS.entitlements'
-            expected = None if kind == 'empty' else DEFAULT if kind == 'unset' else CUSTOM
+            expected = None if kind == 'empty' else (TROLLSTORE if trollstore else DEFAULT) if kind == 'unset' else CUSTOM
             self.assertEqual(entitlements.exists(), expected is not None)
             if expected is not None:
                 self.assertEqual(plistlib.loads(entitlements.read_bytes()), expected)
@@ -89,6 +95,12 @@ class EntitlementsTests(unittest.TestCase):
         for kind in ('relative', 'dotdot', 'absolute', 'unset', 'empty', 'missing'):
             with self.subTest(kind=kind):
                 self.stage(False, kind)
+
+    @unittest.skipUnless(CAN_SIGN, 'needs macOS codesign and a C compiler')
+    def test_trollstore_entitlements(self):
+        for prepare in (True, False):
+            with self.subTest(prepare=prepare):
+                self.stage(prepare, 'unset', trollstore=True)
 
 
 if __name__ == '__main__':

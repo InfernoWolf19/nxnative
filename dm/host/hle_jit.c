@@ -155,8 +155,11 @@ static void jit_map_image(uint8_t *at, const char *dir) {
     const uint8_t *sec = getsectiondata(dm_game_image_header(), "__TEXT", sn, &z);
     if (!sec || z < g_img_size || ((uintptr_t)sec & 0x3fff)) die("jit: the image is not in the game image (__TEXT,%s), or smaller than jit.tsv says", sn);
     vm_address_t a = (vm_address_t)at; vm_prot_t cur = 0, max = 0;
-    if (vm_remap(mach_task_self(), &a, g_img_size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)sec, FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS || a != (vm_address_t)at || !(cur & VM_PROT_EXECUTE))
-        die("jit: cannot remap the image to %p", at);
+    kern_return_t kr = vm_remap(mach_task_self(), &a, g_img_size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)sec, FALSE, &cur, &max, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS || a != (vm_address_t)at)
+        die("jit: cannot remap the image to %p (%d)", at, kr);
+    if (!(cur & VM_PROT_EXECUTE) && vm_protect(mach_task_self(), a, g_img_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS)
+        die("jit: cannot set RX on remapped image at %p (cur %#x max %#x)", at, cur, max);
 #else
     char path[1100]; snprintf(path, sizeof path, "%s/jit.img", dir);
     // As loader.c maps the modules on the Mac: copied into anonymous pages, then sealed read + execute (macOS refuses a fixed executable mapping of the file)

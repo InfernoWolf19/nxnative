@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../
 # -fpreserve-invariance: [[invariant]] position outputs only agree across shaders with this flag (as dmsh_chain.py's MAC_METAL: a depth pre-pass followed by a less-or-equal G-buffer)
 # -O1: -O2's switch folding leaves a control-flow graph Apple's GPU backend can only lower slowly into very large code (as dmsh_chain.py's MAC_METAL)
 # IOS_FLAGS: the iPhone shader libraries' deployment target and math mode, which vk_shaders.py and gl_shaders.py pass too (one place for the version)
-IOS_MIN_FLAG = '-mios-version-min=18.0'
+IOS_MIN_FLAG = '-mios-version-min=16.0'
 IOS_FLAGS = [IOS_MIN_FLAG, '-fmetal-math-mode=relaxed']
 METAL = ['xcrun', '-sdk', 'iphoneos', 'metal', '-c', '-O1', *IOS_FLAGS, '-fpreserve-invariance', '-fwrapv']   # -fwrapv: see dmsh_chain.py MAC_METAL
 METALLIB = ['xcrun', '-sdk', 'iphoneos', 'metallib']

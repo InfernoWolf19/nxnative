@@ -68,7 +68,7 @@ private struct LauncherView: View {
     private static let publisher: String? = LauncherPublisher.read()
 
     private var advancedChangedCount: Int {
-        m.settings.filter { !$0.basic && !m.fixed.contains($0.env) && !$0.isDefault(m.values[$0.env] ?? $0.def) }.count
+        m.settings.filter { !$0.basic && m.visible($0) && !m.fixed.contains($0.env) && !$0.isDefault(m.values[$0.env] ?? $0.def) }.count
     }
 
     private func openAdvanced() {
@@ -143,8 +143,8 @@ private struct LauncherView: View {
             LanPlay.follow(m)
             if let v = m.values["DM_ROTATION"] { dm_rotation_set(v) }
         }
-        .onChange(of: m.values["DM_NETWORK"] ?? "") { _, _ in LanPlay.follow(m) }
-        .onChange(of: m.values["DM_ROTATION"]) { _, v in if let v { dm_rotation_set(v) } }
+        .onChange(of: m.values["DM_NETWORK"] ?? "") { _ in LanPlay.follow(m) }
+        .onChange(of: m.values["DM_ROTATION"]) { v in if let v { dm_rotation_set(v) } }
     }
 
     private func refreshCloudSaves() {
@@ -213,7 +213,7 @@ private struct LauncherView: View {
             }
             .padding(.horizontal, 16).padding(.vertical, 16)
         }
-        .scrollBounceBehavior(.basedOnSize)
+        .dmScrollBounceBasedOnSize()
     }
 
     private var advancedPage: some View {
@@ -232,7 +232,7 @@ private struct LauncherView: View {
             ScrollView {
                 AdvancedSettingsContent(m: m)
             }
-            .scrollBounceBehavior(.basedOnSize)
+            .dmScrollBounceBasedOnSize()
         }
     }
 
@@ -304,6 +304,12 @@ private struct LauncherView: View {
         guard let icons = info("CFBundleIcons") as? [String: Any], let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
               let files = primary["CFBundleIconFiles"] as? [String], let last = files.last else { return nil }
         return UIImage(named: last)
+    }
+}
+
+private extension View {
+    @ViewBuilder func dmScrollBounceBasedOnSize() -> some View {
+        if #available(iOS 16.4, *) { self.scrollBounceBehavior(.basedOnSize) } else { self }
     }
 }
 

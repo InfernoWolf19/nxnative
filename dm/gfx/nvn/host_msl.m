@@ -27,7 +27,10 @@ id<MTLLibrary> host_msl_lib(id<MTLDevice> dev, id<MTL4Compiler> comp, const char
     if (!lib) {   // the build had no Metal compiler, or this system does not take the library: compile its source (through the MTLDevice, also from MTL4Compiler)
         uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         NSString *src = @(k_host_msl[i].src);
-        if (comp) { MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new]; ld.source = src; lib = [comp newLibraryWithDescriptor:ld error:e]; }
+        if (comp) {
+            if (@available(iOS 26.0, macOS 26.0, *)) { MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new]; ld.source = src; lib = [comp newLibraryWithDescriptor:ld error:e]; }
+            else lib = [dev newLibraryWithSource:src options:nil error:e];
+        }
         else lib = [dev newLibraryWithSource:src options:nil error:e];
         HLOG("[RED] host shader library %s %s: compiled from its source in %.1f ms%s", name,
              k_host_msl[i].lib_len ? [NSString stringWithFormat:@"did not load (%@)", le.localizedDescription].UTF8String : "was not compiled when the host was built (no Metal toolchain)",

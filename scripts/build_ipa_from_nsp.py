@@ -79,6 +79,7 @@ ROMFS = 'bundle'                        # 'bundle' = the game files go into the 
                                         #   Copy it to the phone once per game version with the scripts/push_romfs.sh command printed at the end (the app checks that the image is the one it was built for)
 SHADER_FILES = False                    # True = an NVN game's shader library goes into the IPA as its separate files, for install tools that cannot copy a large file (AltServer: 2 GiB; the game files
                                         #   then need ROMFS 'separate' too). False = the library is one file, which installs faster and other install tools take whatever its size
+TROLLSTORE = False                      # True = bundle both increased-memory-limit and extended-virtual-addressing entitlements (for TrollStore on jailbroken iOS 16+) and skip Metal 4 pipeline archives
 PREPARE_XCODE = False                   # prepare a per-game Xcode project and add it to the workspace instead of packing an IPA; requires KEEP_EXTRACTED
 PLATFORM = 'ios'                        # 'ios' = the IPA (or the Xcode project); 'mac-app' = a double-clickable Mac app of the game; 'mac' = development: build only what running the game on this Mac needs (Mac shaders, the Mac host), no iOS shaders,
                                         #   Xcode project or IPA; keeps the extracted files and prints the command that runs the game (needs Apple silicon)
@@ -4374,6 +4375,7 @@ def parse_args(argv):
                     'pack the app without them instead of stopping')
     ap.add_argument('--allow-other-metal', action='store_true', help='an NVN game: build its shaders with this Mac\'s Metal compiler even when it is below the minimum '
                     '(Xcode 27.0 / 32023.920; recommended/tested in dm/gfx/tools/dmsh_chain.lock: Xcode 27.2) instead of stopping; such shaders can render wrong pictures')
+    ap.add_argument('--trollstore', action='store_true', help='bundle increased-memory-limit + extended-virtual-addressing entitlements (for TrollStore on iOS 16+) and skip Metal 4 pipeline archives')
     ap.add_argument('--profile-out', help='where the provisional profile goes (default: <build folder>/profile: <NSP folder>/<title ID>_build/profile, or under --work-dir)')
     ap.add_argument('--provisional', action='store_true', help='build from a provisional profile even when dm/games has one for the game (tests the guesses)')
     ap.add_argument('--no-heap-check', action='store_true', help='a provisional profile: skip the heap check and the address region check on the Mac (the alias / heap split stays a guess); a derived profile: skip the address region check')
@@ -5084,6 +5086,12 @@ def _main(args, cleanup):
     if env_file: ipa_env['DM_ENV_FILE'] = str(Path(os.path.expanduser(env_file)).resolve())
     show_fps = SHOW_FPS if args.show_fps is None else args.show_fps
     ipa_env['DM_SHOW_FPS'] = '1' if show_fps else '0'
+    trollstore = TROLLSTORE or args.trollstore
+    if trollstore:
+        ipa_env['DM_TROLLSTORE'] = '1'
+        if not gpu_opt:
+            gpu_opt = 'none'
+        say('TrollStore mode (DM_TROLLSTORE=1): bundling increased-memory-limit + extended-virtual-addressing entitlements')
     gpus = ios_gpus(gpu_opt, g, default_gpu_opt)
     ipa_env['DM_PSO_GPUS'] = gpus
     if gfx == 'nvn': say(f'pipeline archive: {"none, the device builds the bases on its first start if it takes the Metal 4 path (--gpu g18p builds one)" if gpus == "none" else gpus + " (made on this Mac with metal-tt; --gpu none leaves it out)"}')

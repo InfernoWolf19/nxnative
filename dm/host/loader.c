@@ -1184,7 +1184,19 @@ static void remap_at(module_t *m, vm_address_t to, const void *from, unsigned lo
     vm_address_t a = to; vm_prot_t cur = 0, max = 0;
     kern_return_t kr = vm_remap(mach_task_self(), &a, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)from, copy, &cur, &max, VM_INHERIT_NONE);
     if (kr != KERN_SUCCESS || a != to) die("%s vm_remap %p → %#lx (%#lx bytes) failed: %d", m->name, from, (unsigned long)to, size, kr);
-    if ((cur & need) != need) die("%s permissions after vm_remap %#x, missing %#x", m->name, cur, need);
+    if ((cur & need) != need) {
+        // On iOS 16.0 vm_remap of signed __TEXT pages can return cur=VM_PROT_READ even when the mapping allows RX; restore `need` via vm_protect as libffi's FFI_EXEC_TRAMPOLINE_TABLE does.
+        kern_return_t pkr = vm_protect(mach_task_self(), a, size, FALSE, need);
+        if (pkr == KERN_SUCCESS) {
+            LOG("%s vm_remap cur %#x max %#x → vm_protect(%#x) OK", m->name, cur, max, need);
+        } else {
+            vm_address_t ra = a; vm_size_t rsz = 0; natural_t depth = 0;
+            vm_region_submap_info_data_64_t ri = {0}; mach_msg_type_number_t rcnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+            kern_return_t rkr = vm_region_recurse_64(mach_task_self(), &ra, &rsz, &depth, (vm_region_recurse_info_t)&ri, &rcnt);
+            die("%s permissions after vm_remap %#x (max %#x), missing %#x (vm_protect %d, region %d prot %#x/%#x)",
+                m->name, cur, max, need, pkr, rkr, (unsigned)ri.protection, (unsigned)ri.max_protection);
+        }
+    }
 }
 // The image the game's embedded sections (modules, NROs, JIT image) are read from (front.h dm_set_game_image_header). getsectiondata takes any loaded image's header and applies its slide
 #include "front.h"

@@ -72,7 +72,7 @@ static void as_drop_pool(const void *pool) {   // g_mu held: cannot race a new A
 // software BVH emulation and leave MTL4 AS encoder methods as no-ops while
 // supporting Metal 3 MTLAccelerationStructureCommandEncoder on the classic queue.
 static int g_as_mtl3_force;   // test hook (t_nvn_accel): forces the pre-Apple9 Metal 3 AS path; the host never sets it
-static int as_use_mtl3(void) { return g_as_mtl3_force || ![g_dev supportsFamily:MTLGPUFamilyApple9]; }
+static int as_use_mtl3(void) { return g_mtl3 || g_as_mtl3_force || ![g_dev supportsFamily:MTLGPUFamilyApple9]; }
 
 typedef struct { id<MTLBuffer> buffer; uint64_t offset, gpu, length; } as_buf;
 static as_buf as_buf_range(uint64_t address, uint64_t length) {
@@ -159,8 +159,10 @@ static MTLAccelerationStructureDescriptor *as_descriptor(const nvn_as_build *b, 
         }
         if(mtl3) {
             MTLInstanceAccelerationStructureDescriptor *d=[MTLInstanceAccelerationStructureDescriptor descriptor];
-            d.usage=usage; d.instanceCount=count; d.instanceDescriptorType=MTLAccelerationStructureInstanceDescriptorTypeIndirect;
-            d.instanceDescriptorStride=stride; d.instanceTransformationMatrixLayout=MTLMatrixLayoutRowMajor;
+            d.usage=usage; d.instanceCount=count;
+            if (@available(iOS 17.0, macOS 14.0, *)) d.instanceDescriptorType=MTLAccelerationStructureInstanceDescriptorTypeIndirect;
+            d.instanceDescriptorStride=stride;
+            if (@available(iOS 18.0, macOS 15.0, *)) d.instanceTransformationMatrixLayout=MTLMatrixLayoutRowMajor;
             if(out) { d.instanceDescriptorBuffer=out; d.instanceDescriptorBufferOffset=oo; }
             return d;
         }

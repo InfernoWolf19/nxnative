@@ -317,8 +317,8 @@ uint32_t dm_ssl_import_client(void *object, uint64_t *out, const void *bytes, un
     NSString *passphrase = password_size ? [[NSString alloc] initWithBytes:password length:password_size encoding:NSASCIIStringEncoding] : @"";
     if (!passphrase) return DM_SSL_FAIL;
     NSData *data = [NSData dataWithBytes:bytes length:size];
-    NSDictionary *options = @{(__bridge NSString *)kSecImportExportPassphrase: passphrase,
-                              (__bridge NSString *)kSecImportToMemoryOnly: @YES};
+    NSMutableDictionary *options = [NSMutableDictionary dictionaryWithObject:passphrase forKey:(__bridge NSString *)kSecImportExportPassphrase];
+    if (@available(iOS 18.0, macOS 15.0, *)) options[(__bridge NSString *)kSecImportToMemoryOnly] = @YES;
     CFArrayRef imported = NULL;
     OSStatus status = SecPKCS12Import((__bridge CFDataRef)data, (__bridge CFDictionaryRef)options, &imported);
     NSArray<NSDictionary *> *items = CFBridgingRelease(imported);

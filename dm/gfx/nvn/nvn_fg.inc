@@ -12,7 +12,7 @@ static int g_fg_mode = -1;
 static int fg_on(void) {
     if (g_fg_mode >= 0) return g_fg_mode;
     const char *e = getenv("DM_FRAMEGEN"); int v = e && atoi(e) > 0;
-    int sup = g_q4 != nil;
+    int sup = g_q4 != nil && !g_mtl3;
     [[NSUserDefaults standardUserDefaults] setBool:!sup forKey:@"dm.framegen.unsupported"];
     if (v && !sup) {
         MLOG("[RED] frame generation (DM_FRAMEGEN): this GPU lacks Metal 4; frames are shown as the game draws them");
@@ -101,10 +101,9 @@ static int fg_scale(id<MTL4CommandBuffer> cb, int k, id<MTLTexture> src, id<MTLT
         if (!g_fg_scale_pso) { RED_ONCE(184, "frame generation: no pipeline to copy at shown size (format %lu): %s", (unsigned long)dst.pixelFormat, e.description.UTF8String); return 0; }
     }
     if (!g_fg_scale_args) {
-        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 1; ad.maxSamplerStateBindCount = 1; ad.maxBufferBindCount = 1;
-        g_fg_scale_args = [g_dev newArgumentTableWithDescriptor:ad error:&e];
+        g_fg_scale_args = dm_arg_table_new(1, 1, 1, NO, &e);
         MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear; sd.supportArgumentBuffers = YES;
-        g_fg_scale_samp = [g_dev newSamplerStateWithDescriptor:sd];
+        g_fg_scale_samp = dm_sampler_new(g_dev, sd);
         if (!g_fg_scale_args || !g_fg_scale_samp) { RED_ONCE(184, "frame generation: no argument table to copy at shown size"); g_fg_scale_args = nil; return 0; }
     }
     if (!g_fg_uv[k]) {
@@ -116,7 +115,7 @@ static int fg_scale(id<MTL4CommandBuffer> cb, int k, id<MTLTexture> src, id<MTLT
     memset(uv, 0, sizeof(float) * PRESENT_UNIFORMS);
     uv[0] = r[0] / w; uv[1] = r[1] / h; uv[2] = r[2] / w; uv[3] = r[3] / h;
     uv[4] = (r[0] + 0.5f) / w; uv[5] = (r[1] + 0.5f) / h; uv[6] = (r[0] + r[2] - 0.5f) / w; uv[7] = (r[1] + r[3] - 0.5f) / h;
-    MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
+    MTL4RenderPassDescriptor *rp = dm_rpd_new();
     rp.colorAttachments[0].texture = dst; rp.colorAttachments[0].loadAction = MTLLoadActionDontCare; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTL4RenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
     if (!en) { RED_ONCE(184, "frame generation: no render encoder to copy at shown size"); return 0; }
@@ -147,8 +146,7 @@ static int fgw_init(void) {
         g_fgw_ps[i] = f ? [g_dev newComputePipelineStateWithFunction:f error:&err] : nil;
         if (!g_fgw_ps[i]) { MLOG("[RED] frame generation: no %s pipeline (%s)", fn[i], err.description.UTF8String); return g_fgw_ok = 0; }
     }
-    MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 5; ad.maxBufferBindCount = 1;
-    g_fgw_args = [g_dev newArgumentTableWithDescriptor:ad error:&err];
+    g_fgw_args = dm_arg_table_new(1, 5, 0, NO, &err);
     if (!g_fgw_args) { MLOG("[RED] frame generation: no argument table (%s)", err.description.UTF8String); return g_fgw_ok = 0; }
     __unsafe_unretained id<MTLAllocation> added[SNAP_MAX];
     for (int i = 0; i < SNAP_MAX; i++) {

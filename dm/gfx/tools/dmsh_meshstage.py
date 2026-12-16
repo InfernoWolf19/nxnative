@@ -243,7 +243,11 @@ def to_stage(msl, i, reads=None):
     thr, pay = i['threads'], i['payload'] + 3 >> 2
     wg, inp, out, prim = lay[0] >> 2, lay[1] >> 2, lay[2] >> 2, lay[3]
     bar = 'mem_flags::mem_device | mem_flags::mem_threadgroup' if spill else 'mem_flags::mem_threadgroup'   # the device slice is ordered by the same barriers
-    fence = '    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);\n'
+    fence = ('#if defined(__HAVE_ATOMIC_FENCE__)\n'
+             '    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);\n'
+             '#else\n'
+             '    threadgroup_barrier(mem_flags::mem_device);\n'
+             '#endif\n')
     if spill:
         # The slice (dmsh_abi.h DMSH_MESH_SCRATCH_*): lane 0 takes a ticket and claims the slice at ticket & mask when its flag is free or names a submission that is over, compare-and-swap to
         # this group's tag (a 32-thread group is one SIMD-group on Apple GPUs: lane 0's atomics, broadcast); a slice another group owns costs a new ticket. The entry clears the flag after its

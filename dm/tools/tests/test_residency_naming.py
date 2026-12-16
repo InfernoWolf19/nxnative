@@ -30,8 +30,9 @@ class ResidencyNaming(unittest.TestCase):
     def test_command_buffers_end_in_cb_end(self):
         found = hits(r'\bendCommandBuffer\b')
         allowed = [h for h in found if h[0] == 'nvn_mtl.m' and h[2].startswith('[(id<MTL4CommandBuffer>)cb endCommandBuffer]')
-                   or h[0] == 'nvn_rec.h' and h[2].startswith('- (void)endCommandBuffer')]
-        self.assertEqual(len(allowed), 2, found)   # the helper's own end and the recorder's stand-in
+                   or h[0] == 'nvn_rec.h' and h[2].startswith('- (void)endCommandBuffer')
+                   or h[0] == 'nvn_mtl3.h' and h[2].startswith('- (void)endCommandBuffer')]
+        self.assertEqual(len(allowed), 4, found)   # the helper's own end, the recorder's stand-in, and the Metal 3 proxy's decl/impl
         self.assertEqual([h for h in found if h not in allowed], [])
 
     def test_classic_command_buffers_come_from_cl_cb(self):

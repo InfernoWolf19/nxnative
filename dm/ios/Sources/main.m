@@ -116,7 +116,10 @@ const char *front_ios_device_check(void) {
     static char msg[320]; static int done;
     if (done++) return msg[0] ? msg : NULL;
     id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();   // the system default device, the one the graphics layers take (mtl_init repeats this check for the other routes)
-    if (gpu.supportsBCTextureCompression) return NULL;
+    BOOL bc = NO;
+    if (@available(iOS 16.4, *)) bc = gpu.supportsBCTextureCompression;
+    else bc = [gpu supportsFamily:MTLGPUFamilyMac2] || [gpu supportsFamily:MTLGPUFamilyApple7];
+    if (bc) return NULL;
     snprintf(msg, sizeof msg, "This device's GPU (%s) cannot read BC-compressed textures, which the games use. It needs an iPhone 15 Pro or newer (A17 Pro chip or later) or an iPad with an M1 chip or later.",
              gpu ? gpu.name.UTF8String : "no Metal device");
     fprintf(stderr, "[RED] boot: %s\n", msg);

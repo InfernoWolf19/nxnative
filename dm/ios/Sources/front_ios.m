@@ -55,9 +55,11 @@ static UILabel *front_ios_fps_label(void);
 + (Class)layerClass { return CAMetalLayer.class; }
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super initWithFrame:f])) {
-        [self registerForTraitChanges:@[UITraitDisplayScale.class] withHandler:^(id<UITraitEnvironment> environment, UITraitCollection *previous) {
-            [(UIView *)environment setNeedsLayout];
-        }];
+        if (@available(iOS 17.0, *)) {
+            [self registerForTraitChanges:@[UITraitDisplayScale.class] withHandler:^(id<UITraitEnvironment> environment, UITraitCollection *previous) {
+                [(UIView *)environment setNeedsLayout];
+            }];
+        }
         CAMetalLayer *l = (CAMetalLayer *)self.layer;
         l.device = MTLCreateSystemDefaultDevice();
         front_hdr_layer_apply(l, 0);   // the game's sRGB bytes, labelled as such (HDR output, below)
@@ -65,6 +67,10 @@ static UILabel *front_ios_fps_label(void);
         self.backgroundColor = UIColor.blackColor;
     }
     return self;
+}
+- (void)traitCollectionDidChange:(UITraitCollection *)prev {
+    [super traitCollectionDidChange:prev];
+    if (prev && prev.displayScale != self.traitCollection.displayScale) [self setNeedsLayout];
 }
 - (void)didMoveToWindow { [super didMoveToWindow]; [self setNeedsLayout]; screen_refresh(); }   // the phone's screen or a TV's (DmTVSceneDelegate)
 - (void)layoutSubviews {   // render at the pixels of the screen the view is on (an iPad window can move to another), at most maxPixelWidth across
@@ -206,7 +212,9 @@ static void launcher_done(void) { [g_root startGame]; }
     self.pictureScale = picture_number(getenv("DM_VIEWPORT_SCALE"), 1);
     self.pictureX = picture_number(getenv("DM_VIEWPORT_X"), 0);
     self.pictureY = picture_number(getenv("DM_VIEWPORT_Y"), 0);
-    self.view.window.traitOverrides.preferredContentSizeCategory = UIContentSizeCategorySmall;   // UIKit draws the in-game menu (GameMenu.swift) in this window: it keeps one compact text size over the game, whatever the system's text size
+    if (@available(iOS 17.0, *)) {
+        self.view.window.traitOverrides.preferredContentSizeCategory = UIContentSizeCategorySmall;   // UIKit draws the in-game menu (GameMenu.swift) in this window: it keeps one compact text size over the game, whatever the system's text size
+    }
     self.game = [[DmGameView alloc] initWithFrame:self.view.bounds];
     dm_prewarm_upload_schedule();
     [self.view addSubview:self.game];

@@ -110,7 +110,12 @@ final class LauncherModel: ObservableObject {
     // A row with "needs" is a sub-setting of the row it names: drawn only while that setting has that value, so a
     // setting that cannot do anything is not offered (an upscaler's detail with the upscaler off, rumble strength
     // with rumble off). A row naming a setting this game does not have stays drawn, as it has nothing to hide behind
+    private static let metal4Only: Set<String> = ["DM_FRAMEGEN", "DM_PSO_MTL4", "DM_PSO_PREBUILD", "DM_PSO_WARM_MAX"]
+
     func visible(_ s: Setting) -> Bool {
+        if #available(iOS 26.0, macOS 26.0, *) {} else {
+            if Self.metal4Only.contains(s.env), !fixed.contains(s.env) { return false }
+        }
         guard let n = s.needs, let eq = n.firstIndex(of: "=") else { return true }
         let key = String(n[n.startIndex..<eq]), want = String(n[n.index(after: eq)...])
         guard let v = values[key] else { return true }

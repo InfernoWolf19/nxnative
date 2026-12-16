@@ -175,7 +175,11 @@ static void phone_motion_start(UIView *body) {
     if (!g_motion.deviceMotionAvailable) { LOG("front end: no device motion, the phone's gyro is not used"); return; }
     LOG("front end: the phone's gyro drives the controller's six-axis sensor %s", mode < 0 ? "while no controller supplies fresh motion" : "always (DM_PHONE_MOTION=1)");
     g_motion.deviceMotionUpdateInterval = 1.0 / 100;
+#if defined(__IPHONE_27_0)
     if (@available(iOS 27.0, *)) { g_motion.deviceMotionBody = body; g_motion_body = YES; LOG("front end: the phone's motion comes in the pad view's frame (deviceMotionBody)"); }
+#else
+    (void)body;
+#endif
     NSOperationQueue *q = [NSOperationQueue new]; q.maxConcurrentOperationCount = 1;
     [g_motion startDeviceMotionUpdatesToQueue:q withHandler:^(CMDeviceMotion *d, NSError *err) {
         (void)err; if (!d) return;
@@ -309,12 +313,19 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
     return YES;
 }
 
+- (void)traitCollectionDidChange:(UITraitCollection *)prev {
+    [super traitCollectionDidChange:prev];
+    if (prev && prev.displayScale != self.traitCollection.displayScale) [self setNeedsLayout];
+}
+
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super initWithFrame:f])) {
         _layout = dm_layout(self.bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);   // until the front end arranges it
-        [self registerForTraitChanges:@[UITraitDisplayScale.class] withHandler:^(id<UITraitEnvironment> environment, UITraitCollection *previous) {
-            [(UIView *)environment setNeedsLayout];
-        }];
+        if (@available(iOS 17.0, *)) {
+            [self registerForTraitChanges:@[UITraitDisplayScale.class] withHandler:^(id<UITraitEnvironment> environment, UITraitCollection *previous) {
+                [(UIView *)environment setNeedsLayout];
+            }];
+        }
         self.multipleTouchEnabled = YES; self.opaque = NO; self.backgroundColor = UIColor.clearColor;
         const char *feedback = getenv("DM_TOUCH_HAPTICS");
         if (!feedback || atoi(feedback)) {
@@ -1065,19 +1076,25 @@ static void pad_report(GCController *c, uint64_t m, float lx, float ly, float rx
 }
 // iOS presents a lone Joy-Con sideways through live input, with no extended gamepad (#2971).
 // Its direction pad is the stick and the face buttons go by position, as in SDL's Apple mapping.
+API_AVAILABLE(ios(17.0))
 static GCControllerLiveInput *pad_live_input(GCController *c) {
     NSString *category = c.productCategory;
     if ([category isEqualToString:@"Nintendo Switch Joy-Con (L)"] || [category isEqualToString:@"Nintendo Switch Joy-Con (R)"]) return c.input;
     return nil;
 }
+API_AVAILABLE(ios(17.0))
 static id<GCDirectionPadElement> pad_live_stick(GCControllerLiveInput *input) {
     return input.dpads[GCInputLeftThumbstick] ?: input.dpads[GCInputDirectionPad];
 }
 static BOOL pad_usable(GCController *c) {
     if (c.extendedGamepad) return YES;
-    GCControllerLiveInput *input = pad_live_input(c);
-    return pad_live_stick(input) || input.buttons[GCInputButtonA] || input.buttons[GCInputButtonX];
+    if (@available(iOS 17.0, *)) {
+        GCControllerLiveInput *input = pad_live_input(c);
+        return pad_live_stick(input) || input.buttons[GCInputButtonA] || input.buttons[GCInputButtonX];
+    }
+    return NO;
 }
+API_AVAILABLE(ios(17.0))
 static uint64_t pad_live_buttons(GCControllerLiveInput *input) {
     uint64_t m = 0;
     #define K(name, bit) if (input.buttons[name].pressedInput.pressed) m |= 1ull << bit
@@ -1090,10 +1107,12 @@ static uint64_t pad_live_buttons(GCControllerLiveInput *input) {
 static void read_pad(GCController *c) {
     GCExtendedGamepad *g = c.extendedGamepad;
     if (!g) {
-        GCControllerLiveInput *input = pad_live_input(c);
-        if (!input) return;
-        id<GCDirectionPadElement> stick = pad_live_stick(input);
-        pad_report(c, pad_live_buttons(input), stick.xAxis.value, stick.yAxis.value, 0, 0);
+        if (@available(iOS 17.0, *)) {
+            GCControllerLiveInput *input = pad_live_input(c);
+            if (!input) return;
+            id<GCDirectionPadElement> stick = pad_live_stick(input);
+            pad_report(c, pad_live_buttons(input), stick.xAxis.value, stick.yAxis.value, 0, 0);
+        }
         return;
     }
     _Static_assert(DM_BTN_A == 1u << B_A && DM_BTN_B == 1u << B_B && DM_BTN_X == 1u << B_X && DM_BTN_Y == 1u << B_Y, "face button bits");
@@ -1123,7 +1142,7 @@ static BOOL pad_listen(GCController *c) {
             (void)el;
             if (profile.valueChangedHandler) read_pad(profile.controller);
         };
-    } else {
+    } else if (@available(iOS 17.0, *)) {
         // The system keeps Home and Capture for a lone Joy-Con, as before it had a game input route.
         GCControllerLiveInput *input = c.input;
         if (input.elementValueDidChangeHandler) return NO;
@@ -1133,6 +1152,8 @@ static BOOL pad_listen(GCController *c) {
             GCController *controller = weak;
             if (controller && state.elementValueDidChangeHandler) read_pad(controller);
         };
+    } else {
+        return NO;
     }
     return YES;
 }
@@ -1140,7 +1161,9 @@ static void pad_unlisten(GCController *c) {
     if (c.extendedGamepad) {
         c.extendedGamepad.valueChangedHandler = nil;
         c.physicalInputProfile.buttons[GCInputButtonShare].pressedChangedHandler = nil;
-    } else pad_live_input(c).elementValueDidChangeHandler = nil;
+    } else if (@available(iOS 17.0, *)) {
+        pad_live_input(c).elementValueDidChangeHandler = nil;
+    }
 }
 static const char *pad_name(GCController *c) { return c.vendorName.UTF8String ?: "?"; }
 // Player lights of player p (pad_apple.h), and a log line when it has a player
@@ -1268,9 +1291,11 @@ static void cp_buttons(int *a, int *b) {
     for (GCController *c in GCController.controllers) {
         GCExtendedGamepad *g = c.extendedGamepad;
         if (g) { *a |= g.buttonA.isPressed; *b |= g.buttonB.isPressed; }
-        else if (pad_usable(c)) {
-            uint64_t m = pad_live_buttons(c.input);
-            *a |= (m & DM_BTN_A) != 0; *b |= (m & DM_BTN_B) != 0;
+        else if (@available(iOS 17.0, *)) {
+            if (pad_usable(c)) {
+                uint64_t m = pad_live_buttons(c.input);
+                *a |= (m & DM_BTN_A) != 0; *b |= (m & DM_BTN_B) != 0;
+            }
         }
     }
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2_pad_ab(&d->st, a, b);   // Switch 2 controllers (pad_switch2_apple.h)

@@ -80,11 +80,15 @@ struct Box<Rows: View>: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Group(subviews: rows) { subviews in
-                ForEach(Array(subviews.enumerated()), id: \.element.id) { i, row in
-                    if i > 0 { Divider().padding(.horizontal, 10) }
-                    row.padding(.horizontal, inset ? 10 : 0).padding(.vertical, inset ? 8 : 0).frame(minHeight: inset ? 40 : 0)
+            if #available(iOS 18.0, macOS 15.0, *) {
+                Group(subviews: rows) { subviews in
+                    ForEach(Array(subviews.enumerated()), id: \.element.id) { i, row in
+                        if i > 0 { Divider().padding(.horizontal, 10) }
+                        row.padding(.horizontal, inset ? 10 : 0).padding(.vertical, inset ? 8 : 0).frame(minHeight: inset ? 40 : 0)
+                    }
                 }
+            } else {
+                rows.padding(.horizontal, inset ? 10 : 0).padding(.vertical, inset ? 8 : 0).frame(minHeight: inset ? 40 : 0)
             }
         }
         .background(Surface.box, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -355,6 +359,18 @@ struct SettingLine: View, Equatable {
     }
 }
 
+private extension View {
+    @ViewBuilder func dmScrollBounceBasedOnSize() -> some View {
+        if #available(iOS 16.4, macOS 13.3, *) { self.scrollBounceBehavior(.basedOnSize) } else { self }
+    }
+    @ViewBuilder func dmDefaultScrollAnchorCenter() -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) { self.defaultScrollAnchor(.center, for: .alignment) } else { self }
+    }
+    @ViewBuilder func dmPresentationCompactAdaptationPopover() -> some View {
+        if #available(iOS 16.4, macOS 13.3, *) { self.presentationCompactAdaptation(.popover) } else { self }
+    }
+}
+
 /// What a setting does, on demand: a small info button after its name.
 struct InfoButton: View {
     let title, text: String
@@ -384,10 +400,10 @@ struct InfoButton: View {
                 FittedWidth(cap: 260) { Text(text).font(.footnote) }
                     .padding(14)
             }
-            .scrollBounceBehavior(.basedOnSize)
+            .dmScrollBounceBasedOnSize()
             // The popover has a minimum height; a one-line note is centred in it rather than pinned to the top.
-            .defaultScrollAnchor(.center, for: .alignment)
-            .presentationCompactAdaptation(.popover)
+            .dmDefaultScrollAnchorCenter()
+            .dmPresentationCompactAdaptationPopover()
         }
         #endif
         .accessibilityLabel("About \(title)")
@@ -694,9 +710,14 @@ struct AdvancedNavRow: View {
                 Text("Advanced settings")
                 Spacer(minLength: 8)
                 if changed > 0 {
-                    Text(changed == 1 ? "1 changed" : "\(changed) changed")
-                        .foregroundStyle(.secondary)
-                        .contentTransition(.numericText(value: Double(changed)))
+                    if #available(iOS 17.0, macOS 14.0, *) {
+                        Text(changed == 1 ? "1 changed" : "\(changed) changed")
+                            .foregroundStyle(.secondary)
+                            .contentTransition(.numericText(value: Double(changed)))
+                    } else {
+                        Text(changed == 1 ? "1 changed" : "\(changed) changed")
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Image(systemName: "chevron.right")
                     .font(.system(size: 11, weight: .semibold))
@@ -707,7 +728,7 @@ struct AdvancedNavRow: View {
             .contentShape(.rect)
         }
         .buttonStyle(PressRow())
-        .animation(.snappy(duration: 0.2), value: changed)
+        .animation({ if #available(iOS 17.0, macOS 14.0, *) { return .snappy(duration: 0.2) } else { return .easeOut(duration: 0.2) } }(), value: changed)
         .accessibilityHint("Opens advanced settings")
     }
 }
@@ -784,7 +805,7 @@ struct LanPeersRow: View {
                 .textFieldStyle(.roundedBorder)
                 .disabled(locked)
                 .padding(.leading, 30)
-                .onChange(of: text) { _, new in
+                .onChange(of: text) { new in
                     guard !locked else { return }
                     if !m.ignoreSaved { saved = new }
                     if new.isEmpty { unsetenv("DM_LAN_PEERS") } else { setenv("DM_LAN_PEERS", new, 1) }

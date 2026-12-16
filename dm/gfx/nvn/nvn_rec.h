@@ -31,10 +31,21 @@ static _Atomic uint64_t g_ubc_wakes;   // wake calls made, both ways (t_ubc_wait
 #ifndef UBC_T_SLEEPING   // t_ubc_wait: holds the copy thread on its way to sleep, so that a late wake call lands there
 #define UBC_T_SLEEPING() ((void)0)
 #endif
+static pthread_mutex_t g_ubc_fb_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_ubc_fb_cv = PTHREAD_COND_INITIALIZER;
 static int ubc_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_UB_COPY_THREAD"); v = !(e && !strcmp(e, "0")); } return v; }
 // Wake the copy thread if it sleeps; only ubc_push, after its store to g_ubc_head (pushes between the wake and the thread clearing its flag make a call each, harmless)
 static inline void ubc_kick(void) {
-    if (atomic_load(&g_ubc_sleeping)) { atomic_fetch_add_explicit(&g_ubc_wakes, 1, memory_order_relaxed); os_sync_wake_by_address_any(&g_ubc_head, sizeof g_ubc_head, OS_SYNC_WAKE_BY_ADDRESS_NONE); }
+    if (atomic_load(&g_ubc_sleeping)) {
+        atomic_fetch_add_explicit(&g_ubc_wakes, 1, memory_order_relaxed);
+        if (@available(iOS 17.4, macOS 14.4, *)) {
+            os_sync_wake_by_address_any(&g_ubc_head, sizeof g_ubc_head, OS_SYNC_WAKE_BY_ADDRESS_NONE);
+        } else {
+            pthread_mutex_lock(&g_ubc_fb_mu);
+            pthread_cond_broadcast(&g_ubc_fb_cv);
+            pthread_mutex_unlock(&g_ubc_fb_mu);
+        }
+    }
 }
 static void *ubc_thread(void *arg) {
     (void)arg; pthread_setname_np("dm-ub-copy"); pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -45,14 +56,29 @@ static void *ubc_thread(void *arg) {
             atomic_store(&g_ubc_sleeping, 1);
             if ((h = atomic_load(&g_ubc_head)) != t) break;
             UBC_T_SLEEPING();
-            os_sync_wait_on_address(&g_ubc_head, t, sizeof g_ubc_head, OS_SYNC_WAIT_ON_ADDRESS_NONE);   // returns at once if the word is no longer t; EINTR and spurious returns loop
+            if (@available(iOS 17.4, macOS 14.4, *)) {
+                os_sync_wait_on_address(&g_ubc_head, t, sizeof g_ubc_head, OS_SYNC_WAIT_ON_ADDRESS_NONE);   // returns at once if the word is no longer t; EINTR and spurious returns loop
+            } else {
+                pthread_mutex_lock(&g_ubc_fb_mu);
+                if (atomic_load(&g_ubc_head) == t) pthread_cond_wait(&g_ubc_fb_cv, &g_ubc_fb_mu);
+                pthread_mutex_unlock(&g_ubc_fb_mu);
+            }
             atomic_store(&g_ubc_sleeping, 0);   // awake: set again before the next sleep's look at the word
             h = atomic_load(&g_ubc_head);
         }
         atomic_store_explicit(&g_ubc_sleeping, 0, memory_order_relaxed);   // also when the look found a push
         for (; t < h; t++) { const ubc_op *o = &g_ubc[t % UBC_N]; memcpy(o->d, o->s, o->n); }
         atomic_store(&g_ubc_done, t);
-        if (atomic_load(&g_ubc_waiting)) { atomic_fetch_add_explicit(&g_ubc_wakes, 1, memory_order_relaxed); os_sync_wake_by_address_all(&g_ubc_done, sizeof g_ubc_done, OS_SYNC_WAKE_BY_ADDRESS_NONE); }
+        if (atomic_load(&g_ubc_waiting)) {
+            atomic_fetch_add_explicit(&g_ubc_wakes, 1, memory_order_relaxed);
+            if (@available(iOS 17.4, macOS 14.4, *)) {
+                os_sync_wake_by_address_all(&g_ubc_done, sizeof g_ubc_done, OS_SYNC_WAKE_BY_ADDRESS_NONE);
+            } else {
+                pthread_mutex_lock(&g_ubc_fb_mu);
+                pthread_cond_broadcast(&g_ubc_fb_cv);
+                pthread_mutex_unlock(&g_ubc_fb_mu);
+            }
+        }
     }
     return NULL;
 }
@@ -64,7 +90,15 @@ static void ubc_wait(uint64_t seq) {
         if (spin < UBC_SPIN) { __builtin_arm_yield(); if (atomic_load_explicit(&g_ubc_done, memory_order_acquire) >= seq) break; continue; }
         atomic_fetch_add(&g_ubc_waiting, 1);   // counted first, then the word (as the copy thread's store and count load): it sees this waiter or this sees its store
         uint64_t d = atomic_load(&g_ubc_done);
-        if (d < seq) os_sync_wait_on_address(&g_ubc_done, d, sizeof g_ubc_done, OS_SYNC_WAIT_ON_ADDRESS_NONE);
+        if (d < seq) {
+            if (@available(iOS 17.4, macOS 14.4, *)) {
+                os_sync_wait_on_address(&g_ubc_done, d, sizeof g_ubc_done, OS_SYNC_WAIT_ON_ADDRESS_NONE);
+            } else {
+                pthread_mutex_lock(&g_ubc_fb_mu);
+                if (atomic_load(&g_ubc_done) < seq) pthread_cond_wait(&g_ubc_fb_cv, &g_ubc_fb_mu);
+                pthread_mutex_unlock(&g_ubc_fb_mu);
+            }
+        }
         atomic_fetch_sub(&g_ubc_waiting, 1);
         if (atomic_load_explicit(&g_ubc_done, memory_order_acquire) >= seq) break;
     }
@@ -93,6 +127,7 @@ enum {
     RO_T_ADDR, RO_T_ADDR_STRIDE, RO_T_TEX, RO_T_SAMP, RO_T_RESOURCE,
     RO_C_AS_BUILD, RO_C_AS_REFIT, RO_C_AS_COPY, RO_C_AS_SIZE,
     RO_LABEL, RO_R_TS, RO_C_TS,   // diagnostics: DM_NVN_ENC_LABEL, DM_NVN_GPUPROF
+    RO_MTL3_USE_RES, RO_MTL3_USE_GLOBAL,
     RO_NOTE,   // a[0] an _Atomic uint64_t, a[1] a value: the encode thread has made every call before this one (rec_note_wait)
 };
 typedef struct { uint32_t op, nobj; uint64_t a[15]; } rec_t;   // the first nobj slots hold retained objects (0 for nil), released once the call is made
@@ -173,6 +208,21 @@ static void rx_mark_locked(void) {   // after a commit on g_q4, under g_res_comm
     atomic_store_explicit(&g_rx_seq, s, memory_order_release);
     [g_q4 signalEvent:ev value:s];
 }
+static id<MTLCommandBuffer> rx_mark_on_cb_locked(id last_cb) {   // on Metal 3, encode rx_ev directly on last_cb before commit
+    if (!g_mtl3 || ![last_cb isKindOfClass:[DmMtl3CommandBuffer class]]) return nil;
+    id<MTLCommandBuffer> rcb = [(DmMtl3CommandBuffer *)last_cb realCB];
+    if (!rcb) return nil;
+    id<MTLSharedEvent> ev = g_rx_ev;
+    if (!ev) {
+        ev = [g_dev newSharedEvent];
+        if (!ev) MDIE("failed to create the Metal 4 queue progress event");
+        g_rx_ev = ev;
+    }
+    uint64_t s = atomic_load_explicit(&g_rx_seq, memory_order_relaxed) + 1;
+    atomic_store_explicit(&g_rx_seq, s, memory_order_release);
+    [rcb encodeSignalEvent:ev value:s];
+    return rcb;
+}
 static uint64_t rx_inflight(void) {   // commits on g_q4 not yet completed by the GPU (plus any test hold)
     static int fbm = -1; if (fbm < 0) fbm = sw_mode("DM_NVN_SUB_IDLE_FB", 0);
     uint64_t hold = (uint64_t)atomic_load_explicit(&g_rx_busy_hold, memory_order_relaxed);
@@ -197,7 +247,7 @@ static double rx_stamp_s(id heap, int slot) {   // a boundary stamp in seconds o
     NSData *d = [(id<MTL4CounterHeap>)heap resolveCounterRange:NSMakeRange((NSUInteger)slot, 1)]; const MTL4TimestampHeapEntry *en = d.bytes;
     if (!en || d.length < sizeof *en || !en->timestamp) return 0;
     MTLTimestamp cpu = 0, gpu = 0; [g_dev sampleTimestamps:&cpu gpuTimestamp:&gpu];
-    static double scale; if (!scale) { uint64_t hz = [g_dev queryTimestampFrequency]; scale = hz ? 1e9 / (double)hz : 1; }
+    static double scale; if (!scale) { uint64_t hz = 1000000000ull; if (@available(iOS 26.0, macOS 26.0, *)) hz = [g_dev queryTimestampFrequency]; scale = hz ? 1e9 / (double)hz : 1; }
     double ago = (double)gpu - (double)en->timestamp * scale;
     return cpu && ago >= 0 && ago < 2e9 ? ((double)cpu - ago) / 1e9 : 0;
 }
@@ -211,7 +261,7 @@ static void rx_commit(int cur, DmCommitFB *own, uint64_t ubc) {
     if (g_rx_ubc > ubc) ubc = g_rx_ubc;
     g_rx_ubc = 0; g_rx_npend = 0; g_rx_want_stamp = 0; atomic_store(&g_rx_held, 0);
     ubc_wait(ubc);   // the uniform shadows these command buffers read
-    MTL4CommitOptions *o = [MTL4CommitOptions new];
+    MTL4CommitOptions *o = dm_commit_opts_new();
     atomic_fetch_add(&g_rx_fly, 1);
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
         atomic_fetch_sub(&g_rx_fly, 1);
@@ -224,15 +274,21 @@ static void rx_commit(int cur, DmCommitFB *own, uint64_t ubc) {
     }];
     pthread_mutex_lock(&g_res_commit_mu);
     uint64_t at = commit_now(); for (id fb in fbs) if (fb != NSNull.null) gpu_tag_commit(fb, at);
+    id<MTLCommandBuffer> rcb = rx_mark_on_cb_locked(buffers[nb - 1]);
+    if (rcb) {
+        for (int i = 0; i < g_rx_npost; i++) {
+            if (g_rx_post_ev[i]) { [rcb encodeSignalEvent:g_rx_post_ev[i] value:g_rx_post[i].v]; g_rx_post_ev[i] = nil; }
+        }
+    }
     uint64_t elapsed = q4_commit_elapsed(buffers, (NSUInteger)nb, o);
-    rx_mark_locked();
+    if (!rcb) rx_mark_locked();
     pthread_mutex_unlock(&g_res_commit_mu);
     atomic_fetch_sub_explicit(&g_rx_queued, (uint64_t)nb, memory_order_release);   // after rx_mark_locked() so rx_work_pending() sees no 0 gap between queued and in-flight
     if (cur) g_rx_cb = nil;
     g_rx_cbs++; g_rx_merged += (uint64_t)n; g_rx_last_nb = nb;
     for (int i = 0; i < g_rx_npost; i++) {   // what followed the held commits
         if (g_rx_post_ev[i]) { [g_q4 signalEvent:g_rx_post_ev[i] value:g_rx_post[i].v]; g_rx_post_ev[i] = nil; }
-        else { _Atomic uint64_t *np = g_rx_post[i].p; pthread_mutex_lock(&g_note_mu); if (g_rx_post[i].v > atomic_load(np)) atomic_store(np, g_rx_post[i].v); pthread_cond_broadcast(&g_note_cv); pthread_mutex_unlock(&g_note_mu); }
+        else if (g_rx_post[i].p) { _Atomic uint64_t *np = g_rx_post[i].p; pthread_mutex_lock(&g_note_mu); if (g_rx_post[i].v > atomic_load(np)) atomic_store(np, g_rx_post[i].v); pthread_cond_broadcast(&g_note_cv); pthread_mutex_unlock(&g_note_mu); }
     }
     g_rx_npost = 0;
     q4_commit_slow(elapsed, "encode thread (main command buffers)");
@@ -243,7 +299,7 @@ static void rec_exec(const rec_t *r) {
     const uint64_t *a = r->a; __unsafe_unretained id e = g_rx_enc;
     int after = g_rx_after; if (r->op != RO_SIGNAL && r->op != RO_NOTE) g_rx_after = 0;
     switch (r->op) {
-    case RO_CB_NEW: g_rx_cb = [g_dev newCommandBuffer]; break;
+    case RO_CB_NEW: g_rx_cb = dm_cb_new_main(); break;
     case RO_CB_BEGIN: [(id<MTL4CommandBuffer>)g_rx_cb beginCommandBufferWithAllocator:rec_id(a[0])]; break;
     case RO_CB_END: cb_end(g_rx_cb, nil); break;   // names the residency sets (nvn_mtl.m res_name)
     case RO_CB_BLOCK: ((void (^)(id<MTL4CommandBuffer>))rec_id(a[0]))(g_rx_cb); break;
@@ -262,8 +318,10 @@ static void rec_exec(const rec_t *r) {
         rx_flush();
         id<MTL4CommandBuffer> buffers[] = {rec_id(a[1])}; MTL4CommitOptions *o = rec_id(a[0]);
         pthread_mutex_lock(&g_res_commit_mu);   // apart from the residency set's commit, as the present snapshot's queue commit (nvn_mtl.m res_commit)
+        id<MTLCommandBuffer> rcb = rx_mark_on_cb_locked(buffers[0]);
+        if (rcb) mtl3_note_aux_signal(g_rx_ev, atomic_load_explicit(&g_rx_seq, memory_order_relaxed));
         uint64_t elapsed = q4_commit_elapsed(buffers, 1, o);
-        rx_mark_locked(); pthread_mutex_unlock(&g_res_commit_mu);
+        if (!rcb) rx_mark_locked(); pthread_mutex_unlock(&g_res_commit_mu);
         q4_commit_slow(elapsed, (const char *)(uintptr_t)a[2]);
         break; }
     case RO_SIGNAL:
@@ -325,8 +383,14 @@ static void rec_exec(const rec_t *r) {
     case RO_C_AS_REFIT: [(id<MTL4ComputeCommandEncoder>)e refitAccelerationStructure:rec_id(a[0]) descriptor:rec_id(a[1]) destination:rec_id(a[2]) scratchBuffer:(MTL4BufferRange){a[3],a[4]}]; break;
     case RO_C_AS_COPY: if(a[2])[(id<MTL4ComputeCommandEncoder>)e copyAndCompactAccelerationStructure:rec_id(a[0]) toAccelerationStructure:rec_id(a[1])];else[(id<MTL4ComputeCommandEncoder>)e copyAccelerationStructure:rec_id(a[0]) toAccelerationStructure:rec_id(a[1])]; break;
     case RO_C_AS_SIZE: [(id<MTL4ComputeCommandEncoder>)e writeCompactedAccelerationStructureSize:rec_id(a[0]) toBuffer:(MTL4BufferRange){a[1],a[2]}]; break;
-    case RO_T_ADDR: [(id<MTL4ArgumentTable>)rec_id(a[0]) setAddress:a[1] atIndex:a[2]]; break;
-    case RO_T_ADDR_STRIDE: [(id<MTL4ArgumentTable>)rec_id(a[0]) setAddress:a[1] attributeStride:a[2] atIndex:a[3]]; break;
+    case RO_T_ADDR:
+        if (__builtin_expect(g_mtl3, 0)) mtl3_at_set_addr((__bridge DmMtl3ArgumentTable *)(void *)(uintptr_t)a[0], a[1], a[2]);
+        else [(id<MTL4ArgumentTable>)rec_id(a[0]) setAddress:a[1] atIndex:a[2]];
+        break;
+    case RO_T_ADDR_STRIDE:
+        if (__builtin_expect(g_mtl3, 0)) mtl3_at_set_addr((__bridge DmMtl3ArgumentTable *)(void *)(uintptr_t)a[0], a[1], a[3]);
+        else [(id<MTL4ArgumentTable>)rec_id(a[0]) setAddress:a[1] attributeStride:a[2] atIndex:a[3]];
+        break;
     case RO_T_TEX: [(id<MTL4ArgumentTable>)rec_id(a[0]) setTexture:(MTLResourceID){a[1]} atIndex:a[2]]; break;
     case RO_T_SAMP: [(id<MTL4ArgumentTable>)rec_id(a[0]) setSamplerState:(MTLResourceID){a[1]} atIndex:a[2]]; break;
     case RO_T_RESOURCE: [(id<MTL4ArgumentTable>)rec_id(a[0]) setResource:(MTLResourceID){a[1]} atBufferIndex:a[2]]; break;
@@ -336,6 +400,14 @@ static void rec_exec(const rec_t *r) {
         break;
     case RO_C_TS: [(id<MTL4ComputeCommandEncoder>)e writeTimestampWithGranularity:a[1] intoHeap:rec_id(a[0]) atIndex:a[2]];
         if (g_rx_want_stamp && g_rx_npend && rec_id(a[0]) == (id)g_ts_heap) { g_rx_stamp_heap[g_rx_npend - 1] = rec_id(a[0]); g_rx_stamp[g_rx_npend - 1] = (int)a[2]; g_rx_want_stamp = 0; }
+        break;
+    case RO_MTL3_USE_RES:
+        if (a[3]) [(DmMtl3ComputeEncoder *)e mtl3UseResource:rec_id(a[0]) usage:(MTLResourceUsage)a[1]];
+        else mtl3_re_use_res_ex((DmMtl3RenderEncoder *)e, rec_id(a[0]), (MTLResourceUsage)a[1], (MTLRenderStages)a[2], 1);
+        break;
+    case RO_MTL3_USE_GLOBAL:
+        if (a[2]) [(DmMtl3ComputeEncoder *)e mtl3UseGlobal:(uint8_t)a[0]];
+        else [(DmMtl3RenderEncoder *)e mtl3UseGlobal:(uint8_t)a[0] stages:(MTLRenderStages)a[1]];
         break;
     case RO_NOTE: { _Atomic uint64_t *p = (_Atomic uint64_t *)(uintptr_t)a[0];
         if (after && g_rx_npend && g_rx_npost < (int)(sizeof g_rx_post / sizeof *g_rx_post)) { g_rx_post_ev[g_rx_npost] = nil; g_rx_post[g_rx_npost].v = a[1]; g_rx_post[g_rx_npost++].p = p; g_rx_after = 1; break; }   // noted once its command buffer is committed
@@ -457,11 +529,73 @@ static inline void rec_table_addr_stride(__unsafe_unretained id t, uint64_t gpu,
 @end
 static inline id rec_table_real(__unsafe_unretained id t) { return [t isKindOfClass:[DmRecTable class]] ? ((DmRecTable *)t)->real : t; }
 
+static mtl3_use_set g_rec_mtl3_use;
+static uint8_t g_rec_mtl3_glob;
+static MTLRenderStages g_rec_mtl3_gRo, g_rec_mtl3_gRw, g_rec_mtl3_gBuf, g_rec_mtl3_gHeap;
+static inline void rec_mtl3_reset(void) {
+    mtl3_use_reset(&g_rec_mtl3_use, 0);
+    g_rec_mtl3_glob = 0;
+    g_rec_mtl3_gRo = g_rec_mtl3_gRw = g_rec_mtl3_gBuf = g_rec_mtl3_gHeap = 0;
+}
+
+static Class g_rec_enc_cls;
+static inline void rec_mtl3_use_res_r(__unsafe_unretained id<MTLResource> res, MTLResourceUsage usage, MTLRenderStages stages) {
+    if (!res || mtl3_res_all()) return;
+    MTLRenderStages st = stages ? stages : (MTLRenderStageVertex | MTLRenderStageFragment | (mtl3_has_mesh() ? (MTLRenderStageObject | MTLRenderStageMesh) : 0));
+    uint8_t want = mtl3_use_flags(usage, st), merged = want;
+    if (!mtl3_use_insert(&g_rec_mtl3_use, res, want, &merged)) return;
+    rec_t *r = rec_put(RO_MTL3_USE_RES, 1);
+    r->a[0] = rec_obj(res);
+    r->a[1] = (MTLResourceUsage)(merged & 3);
+    r->a[2] = mtl3_flags_to_stages(merged);
+    r->a[3] = 0;
+}
+static inline void rec_mtl3_use_glob_r(uint8_t mask, MTLRenderStages stages) {
+    if (!mask || !g_mtl3_res_global || mtl3_res_all()) return;
+    MTLRenderStages st = stages ? stages : (MTLRenderStageVertex | MTLRenderStageFragment | (mtl3_has_mesh() ? (MTLRenderStageObject | MTLRenderStageMesh) : 0));
+    uint8_t prevMask = g_rec_mtl3_glob;
+    uint8_t newMask = prevMask | mask;
+    uint8_t dirty = 0;
+    if ((mask & MTL3_GLOB_TEX_RO) && (st & ~g_rec_mtl3_gRo)) { g_rec_mtl3_gRo |= st; dirty = 1; }
+    if (mask & (MTL3_GLOB_TEX_RO | MTL3_GLOB_IMG_RW)) {
+        BOOL rwGrew = (newMask & MTL3_GLOB_IMG_RW) && !(prevMask & MTL3_GLOB_IMG_RW);
+        if ((st & ~g_rec_mtl3_gRw) || rwGrew) { g_rec_mtl3_gRw |= st; dirty = 1; }
+    }
+    if ((mask & (MTL3_GLOB_TEX_RO | MTL3_GLOB_IMG_RW)) && (st & ~g_rec_mtl3_gHeap)) { g_rec_mtl3_gHeap |= st; dirty = 1; }
+    if (mask & (MTL3_GLOB_BUF_RO | MTL3_GLOB_BUF_RW)) {
+        BOOL rwGrew = (newMask & MTL3_GLOB_BUF_RW) && !(prevMask & MTL3_GLOB_BUF_RW);
+        if ((st & ~g_rec_mtl3_gBuf) || rwGrew) { g_rec_mtl3_gBuf |= st; dirty = 1; }
+    }
+    g_rec_mtl3_glob = newMask;
+    if (!dirty) return;
+    rec_t *r = rec_put(RO_MTL3_USE_GLOBAL, 0);
+    r->a[0] = mask; r->a[1] = stages; r->a[2] = 0;
+}
+static inline void rec_mtl3_use_res_c(__unsafe_unretained id<MTLResource> res, MTLResourceUsage usage) {
+    if (!res || mtl3_res_all()) return;
+    uint8_t want = (usage & MTLResourceUsageRead ? 1 : 0) | (usage & MTLResourceUsageWrite ? 2 : 0) | 4;
+    if (!(want & 3)) want |= 1;
+    uint8_t merged = want;
+    if (!mtl3_use_insert(&g_rec_mtl3_use, res, want, &merged)) return;
+    rec_t *r = rec_put(RO_MTL3_USE_RES, 1);
+    r->a[0] = rec_obj(res);
+    r->a[1] = (MTLResourceUsage)(merged & 3);
+    r->a[2] = 0;
+    r->a[3] = 1;
+}
+static inline void rec_mtl3_use_glob_c(uint8_t mask) {
+    if (!mask || !g_mtl3_res_global || mtl3_res_all()) return;
+    if (!(mask & ~g_rec_mtl3_glob)) return;
+    g_rec_mtl3_glob |= mask;
+    rec_t *r = rec_put(RO_MTL3_USE_GLOBAL, 0);
+    r->a[0] = mask; r->a[1] = 0; r->a[2] = 1;
+}
+
 @interface DmRecEnc : NSObject @end
 @implementation DmRecEnc
 - (BOOL)conformsToProtocol:(Protocol *)p { return p == @protocol(MTL4CommandEncoder) || p == @protocol(MTL4RenderCommandEncoder) || p == @protocol(MTL4ComputeCommandEncoder) || [super conformsToProtocol:p]; }
 - (id)forwardingTargetForSelector:(SEL)s { rec_missing(self, s); }
-- (void)endEncoding { rec_put(RO_END, 0); }
+- (void)endEncoding { rec_mtl3_reset(); rec_put(RO_END, 0); }
 - (void)barrierAfterQueueStages:(MTLStages)a beforeStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v { rec_t *r = rec_put(RO_BAR_QUEUE, 0); r->a[0] = a; r->a[1] = b; r->a[2] = v; }
 - (void)barrierAfterStages:(MTLStages)a beforeQueueStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v { rec_t *r = rec_put(RO_BAR_AFTER_STAGES, 0); r->a[0] = a; r->a[1] = b; r->a[2] = v; }
 - (void)barrierAfterEncoderStages:(MTLStages)a beforeEncoderStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v { rec_t *r = rec_put(RO_BAR_ENCODER, 0); r->a[0] = a; r->a[1] = b; r->a[2] = v; }
@@ -507,44 +641,107 @@ static inline id rec_table_real(__unsafe_unretained id t) { return [t isKindOfCl
 - (void)dispatchThreadgroups:(MTLSize)n threadsPerThreadgroup:(MTLSize)t { rec_t *r = rec_put(RO_C_DISPATCH, 0); r->a[0] = n.width; r->a[1] = n.height; r->a[2] = n.depth; r->a[3] = t.width; r->a[4] = t.height; r->a[5] = t.depth; }
 - (void)dispatchThreadgroupsWithIndirectBuffer:(uint64_t)g threadsPerThreadgroup:(MTLSize)t { rec_t *r = rec_put(RO_C_DISPATCH_IND, 0); r->a[0] = g; r->a[1] = t.width; r->a[2] = t.height; r->a[3] = t.depth; }
 - (void)copyFromBuffer:(id)s sourceOffset:(NSUInteger)so toBuffer:(id)d destinationOffset:(NSUInteger)doff size:(NSUInteger)n {
+    rec_mtl3_reset();
     rec_t *r = rec_put(RO_C_COPY_BB, 2); r->a[0] = rec_obj(s); r->a[1] = rec_obj(d); r->a[2] = so; r->a[3] = doff; r->a[4] = n; }
 - (void)copyFromBuffer:(id)s sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)row sourceBytesPerImage:(NSUInteger)img sourceSize:(MTLSize)z toTexture:(id)d destinationSlice:(NSUInteger)sl destinationLevel:(NSUInteger)lv destinationOrigin:(MTLOrigin)o {
+    rec_mtl3_reset();
     rec_t *r = rec_put(RO_C_COPY_BT, 2); r->a[0] = rec_obj(s); r->a[1] = rec_obj(d); r->a[2] = so; r->a[3] = row; r->a[4] = img; r->a[5] = z.width; r->a[6] = z.height; r->a[7] = z.depth;
     r->a[8] = sl; r->a[9] = lv; r->a[10] = o.x; r->a[11] = o.y; r->a[12] = o.z; }
 // The two copies with blit options move one plane of a combined depth / stencil texture through a buffer (the depth plane copy, nvn_mtl.m enc_b_copy_*_opt); without their stand-ins
 // the encode thread stopped there (t_rt_range, t_unwritten_store with DM_NVN_ENC_THREAD=1, the iOS default)
 - (void)copyFromBuffer:(id)s sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)row sourceBytesPerImage:(NSUInteger)img sourceSize:(MTLSize)z toTexture:(id)d destinationSlice:(NSUInteger)sl destinationLevel:(NSUInteger)lv destinationOrigin:(MTLOrigin)o options:(MTLBlitOption)opt {
+    rec_mtl3_reset();
     rec_t *r = rec_put(RO_C_COPY_BT_OPT, 2); r->a[0] = rec_obj(s); r->a[1] = rec_obj(d); r->a[2] = so; r->a[3] = row; r->a[4] = img; r->a[5] = z.width; r->a[6] = z.height; r->a[7] = z.depth;
     r->a[8] = sl; r->a[9] = lv; r->a[10] = o.x; r->a[11] = o.y; r->a[12] = o.z; r->a[13] = opt; }
 - (void)copyFromTexture:(id)s sourceSlice:(NSUInteger)sl sourceLevel:(NSUInteger)lv sourceOrigin:(MTLOrigin)o sourceSize:(MTLSize)z toBuffer:(id)d destinationOffset:(NSUInteger)doff destinationBytesPerRow:(NSUInteger)row destinationBytesPerImage:(NSUInteger)img {
+    rec_mtl3_reset();
     rec_t *r = rec_put(RO_C_COPY_TB, 2); r->a[0] = rec_obj(s); r->a[1] = rec_obj(d); r->a[2] = sl; r->a[3] = lv; r->a[4] = o.x; r->a[5] = o.y; r->a[6] = o.z; r->a[7] = z.width; r->a[8] = z.height; r->a[9] = z.depth;
     r->a[10] = doff; r->a[11] = row; r->a[12] = img; }
 - (void)copyFromTexture:(id)s sourceSlice:(NSUInteger)sl sourceLevel:(NSUInteger)lv sourceOrigin:(MTLOrigin)o sourceSize:(MTLSize)z toBuffer:(id)d destinationOffset:(NSUInteger)doff destinationBytesPerRow:(NSUInteger)row destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
+    rec_mtl3_reset();
     rec_t *r = rec_put(RO_C_COPY_TB_OPT, 2); r->a[0] = rec_obj(s); r->a[1] = rec_obj(d); r->a[2] = sl; r->a[3] = lv; r->a[4] = o.x; r->a[5] = o.y; r->a[6] = o.z; r->a[7] = z.width; r->a[8] = z.height; r->a[9] = z.depth;
     r->a[10] = doff; r->a[11] = row; r->a[12] = img; r->a[13] = opt; }
 - (void)copyFromTexture:(id)s sourceSlice:(NSUInteger)sl sourceLevel:(NSUInteger)lv sourceOrigin:(MTLOrigin)o sourceSize:(MTLSize)z toTexture:(id)d destinationSlice:(NSUInteger)dsl destinationLevel:(NSUInteger)dlv destinationOrigin:(MTLOrigin)dorg {
+    rec_mtl3_reset();
     rec_t *r = rec_put(RO_C_COPY_TT, 2); r->a[0] = rec_obj(s); r->a[1] = rec_obj(d); r->a[2] = sl; r->a[3] = lv; r->a[4] = o.x; r->a[5] = o.y; r->a[6] = o.z; r->a[7] = z.width; r->a[8] = z.height; r->a[9] = z.depth;
     r->a[10] = dsl; r->a[11] = dlv; r->a[12] = dorg.x; r->a[13] = dorg.y; r->a[14] = dorg.z; }
-- (void)fillBuffer:(id)b range:(NSRange)rg value:(uint8_t)v { rec_t *r = rec_put(RO_C_FILL, 1); r->a[0] = rec_obj(b); r->a[1] = rg.location; r->a[2] = rg.length; r->a[3] = v; }
+- (void)fillBuffer:(id)b range:(NSRange)rg value:(uint8_t)v { rec_mtl3_reset(); rec_t *r = rec_put(RO_C_FILL, 1); r->a[0] = rec_obj(b); r->a[1] = rg.location; r->a[2] = rg.length; r->a[3] = v; }
 // Threadgroup memory for the next dispatches (the tessellation hull kernel, nvn_tess.inc: its patches' control points)
 - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i { rec_t *r = rec_put(RO_C_TGMEM, 0); r->a[0] = n; r->a[1] = i; }
 // Diagnostics: encoder labels (DM_NVN_ENC_LABEL) and timestamps into a counter heap (DM_NVN_GPUPROF); the render form names a stage, the compute form none
 - (void)setLabel:(NSString *)l { rec_put(RO_LABEL, 1)->a[0] = rec_obj(l); }
 - (void)writeTimestampWithGranularity:(MTL4TimestampGranularity)g afterStage:(MTLRenderStages)st intoHeap:(id)h atIndex:(NSUInteger)i { rec_t *r = rec_put(RO_R_TS, 1); r->a[0] = rec_obj(h); r->a[1] = g; r->a[2] = st; r->a[3] = i; }
 - (void)writeTimestampWithGranularity:(MTL4TimestampGranularity)g intoHeap:(id)h atIndex:(NSUInteger)i { rec_t *r = rec_put(RO_C_TS, 1); r->a[0] = rec_obj(h); r->a[1] = g; r->a[2] = i; }
+- (void)mtl3UseResource:(id<MTLResource>)res usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
+    rec_mtl3_use_res_r(res, usage, stages);
+}
+- (void)mtl3UseGlobal:(uint8_t)mask stages:(MTLRenderStages)stages {
+    rec_mtl3_use_glob_r(mask, stages);
+}
+- (void)mtl3UseResource:(id<MTLResource>)res usage:(MTLResourceUsage)usage {
+    rec_mtl3_use_res_c(res, usage);
+}
+- (void)mtl3UseGlobal:(uint8_t)mask {
+    rec_mtl3_use_glob_c(mask);
+}
 @end
+
+static inline void mtl3_enc_use_res(__unsafe_unretained id en, __unsafe_unretained id res, MTLResourceUsage usage, MTLRenderStages stages, int is_compute) {
+    if (!g_mtl3 || !en || !res) return;
+    if (__builtin_expect(object_getClass(en) == g_rec_enc_cls, 1)) {
+        if (is_compute) rec_mtl3_use_res_c((id<MTLResource>)res, usage);
+        else rec_mtl3_use_res_r((id<MTLResource>)res, usage, stages);
+        return;
+    }
+    if (is_compute) [(id)en mtl3UseResource:(id<MTLResource>)res usage:usage];
+    else [(id)en mtl3UseResource:(id<MTLResource>)res usage:usage stages:stages];
+}
+static inline void mtl3_enc_use_global(__unsafe_unretained id en, uint8_t mask, MTLRenderStages stages, int is_compute) {
+    if (!g_mtl3 || !en || !mask) return;
+    if (__builtin_expect(object_getClass(en) == g_rec_enc_cls, 1)) {
+        if (is_compute) rec_mtl3_use_glob_c(mask);
+        else rec_mtl3_use_glob_r(mask, stages);
+        return;
+    }
+    if (is_compute) [(id)en mtl3UseGlobal:mask];
+    else [(id)en mtl3UseGlobal:mask stages:stages];
+}
+static inline void mtl3_enc_use_gpu(__unsafe_unretained id en, uint64_t gpu, MTLResourceUsage usage, MTLRenderStages stages, int is_compute) {
+    if (!g_mtl3 || !en || !gpu) return;
+    __unsafe_unretained id<MTLBuffer> b = nil; NSUInteger off = 0;
+    if (mtl3_buf_lookup(gpu, &b, &off) && b) mtl3_enc_use_res(en, b, usage, stages, is_compute);
+}
+enum { MTL3_CS_PEND_CAP = 256 };
+static struct { __unsafe_unretained id res; MTLResourceUsage usage; } g_mtl3_cs_res[MTL3_CS_PEND_CAP];
+static uint16_t g_mtl3_ncs_res;
+static uint8_t g_mtl3_cs_glob;
+static inline void mtl3_cs_pend_reset(void) { g_mtl3_ncs_res = 0; g_mtl3_cs_glob = 0; }
+static inline void mtl3_cs_pend_res(__unsafe_unretained id res, MTLResourceUsage usage) {
+    if (res && g_mtl3_ncs_res < MTL3_CS_PEND_CAP) {
+        g_mtl3_cs_res[g_mtl3_ncs_res].res = res;
+        g_mtl3_cs_res[g_mtl3_ncs_res].usage = usage;
+        g_mtl3_ncs_res++;
+    }
+}
+static inline void mtl3_cs_pend_glob(uint8_t mask) { g_mtl3_cs_glob |= mask; }
+static inline void mtl3_cs_flush_pend(__unsafe_unretained id ce) {
+    if (!g_mtl3 || !ce) { g_mtl3_ncs_res = 0; g_mtl3_cs_glob = 0; return; }
+    if (g_mtl3_cs_glob) [(id)ce mtl3UseGlobal:g_mtl3_cs_glob];
+    for (uint16_t i = 0; i < g_mtl3_ncs_res; i++) [(id)ce mtl3UseResource:(id<MTLResource>)g_mtl3_cs_res[i].res usage:g_mtl3_cs_res[i].usage];
+    g_mtl3_ncs_res = 0; g_mtl3_cs_glob = 0;
+}
 
 @interface DmRecCB : NSObject @end
 @implementation DmRecCB
 - (id)forwardingTargetForSelector:(SEL)s { rec_missing(self, s); }
 - (void)beginCommandBufferWithAllocator:(id)a { rec_put(RO_CB_BEGIN, 1)->a[0] = rec_obj(a); }
 - (void)endCommandBuffer { rec_put(RO_CB_END, 0); }
-- (id)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)d { rec_put(RO_RE_BEGIN, 1)->a[0] = rec_obj([d copy]); return [DmRecEnc new]; }   // copied: the replay may reuse or change the descriptor afterwards
-- (id)computeCommandEncoder { rec_put(RO_CE_BEGIN, 0); return [DmRecEnc new]; }
+- (id)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)d { rec_mtl3_reset(); if (__builtin_expect(!g_rec_enc_cls, 0)) g_rec_enc_cls = [DmRecEnc class]; rec_put(RO_RE_BEGIN, 1)->a[0] = rec_obj([d copy]); return [DmRecEnc new]; }   // copied: the replay may reuse or change the descriptor afterwards
+- (id)computeCommandEncoder { rec_mtl3_reset(); if (__builtin_expect(!g_rec_enc_cls, 0)) g_rec_enc_cls = [DmRecEnc class]; rec_put(RO_CE_BEGIN, 0); return [DmRecEnc new]; }
 @end
 
 // The replay's entry points
-static id rec_cb_new(void) { if (!rec_on()) return [g_dev newCommandBuffer]; rec_put(RO_CB_NEW, 0); return [DmRecCB new]; }
+static id rec_cb_new(void) { if (!rec_on()) return dm_cb_new_main(); rec_put(RO_CB_NEW, 0); return [DmRecCB new]; }
 // Work a framework encodes itself (MetalFX's scalers) needs the real command buffer: on the encoding thread, in order with the recorded encoders
 static void rec_cb_block(id cb, void (^block)(id<MTL4CommandBuffer>)) {
     if ([cb isKindOfClass:[DmRecCB class]]) rec_put(RO_CB_BLOCK, 1)->a[0] = rec_obj([block copy]);
@@ -563,8 +760,9 @@ static void rec_commit(id cb, DmCommitFB *fb, int end) {   // end: REC_CMT_NOW /
     // Under g_res_commit_mu as the encode thread's commits: nothing lands between a present's copy and its signal (nvn_mtl.m present_copy), which the present would wait for too
     pthread_mutex_lock(&g_res_commit_mu);
     gpu_tag_commit(fb, commit_now());
+    id<MTLCommandBuffer> rcb = rx_mark_on_cb_locked(cb);
     uint64_t elapsed = q4_commit_elapsed(buffers, 1, o);
-    rx_mark_locked();
+    if (!rcb) rx_mark_locked();
     pthread_mutex_unlock(&g_res_commit_mu);
     q4_commit_slow(elapsed, "rec_commit (main command buffer)");
 }
@@ -577,8 +775,10 @@ static void rec_commit_upload(id cb, MTL4CommitOptions *o) {
     }
     id<MTL4CommandBuffer> buffers[] = {cb};
     pthread_mutex_lock(&g_res_commit_mu);   // as rec_commit's
+    id<MTLCommandBuffer> rcb = rx_mark_on_cb_locked(cb);
+    if (rcb) mtl3_note_aux_signal(g_rx_ev, atomic_load_explicit(&g_rx_seq, memory_order_relaxed));
     uint64_t elapsed = q4_commit_elapsed(buffers, 1, o);
-    rx_mark_locked();
+    if (!rcb) rx_mark_locked();
     pthread_mutex_unlock(&g_res_commit_mu);
     q4_commit_slow(elapsed, "rec_commit_upload (upload batch)");
 }
