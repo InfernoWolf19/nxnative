@@ -54,7 +54,7 @@
 #   · Godot Switch port (Brotato): NVN stages in LZO1X-compressed HVP effects (.zfx), see hvp_shaders
 #   · W4 Games' Godot 4 port: Zstandard-wrapped GLSLC outputs in the PCK's .nvn.cache members, see godot_pck_shaders
 #   · Frostbite (EA SPORTS FC 27): the CompiledBytecode resources of the bundles its superbundle tables (.toc) list, in its cas files (Oodle Leviathan, decoded by the game's own decoder in the
-#       Mac host), each a VNVN record with one code area and control section (frostbite.py), see frostbite_jobs and frostbite_shaders
+#       Mac host), each a VNVN or 2NVN record with one code area and control section (frostbite.py), see frostbite_jobs and frostbite_shaders
 #   · IDCL v12 (id Tech 6, Wolfenstein II): GLSLC outputs in indexed renderProgResource members, Oodle Kraken decoded by the game's own decoder in the Mac host; see idcl_jobs
 #   · RES v5 (id Tech 6, DOOM): GLSLC in Deflate-compressed .sb members, with the current .pindex pointing into the numbered .patch files; see idtech_res_jobs
 #   · PDAT (the engine with the namespace phx, Kirby Air Riders): flatbuffer records tagged PMAP, zstd frames in the .dat archives, each holding a program's control sections and code areas, see pdat_jobs and pdat_shaders
@@ -927,26 +927,28 @@ def glslc_shaders(d, label, need=True, skip=(), ranges=None, offsets=None):
 
 
 def parc_shaders(data, label):
-    """GSFX4 effects index GLSLC outputs for the stages of one program."""
-    if not data.startswith(b'GSFX4'):
+    """GSFX4 and GSFX5 share the same four offset/size pairs for one program."""
+    import parc
+    if not data.startswith(parc.EFFECT_MAGICS):
         return glslc_shaders(data, label)
+    magic = data[:5].decode('ascii')
     if len(data) < 0x50 or struct.unpack_from('<I', data, 0x0c)[0] != len(data):
-        red(f'{label}: invalid GSFX4 size')
+        red(f'{label}: invalid {magic} size')
     stages = {}
     end = 0x50
     for start, size in struct.iter_unpack('<II', data[0x30:0x50]):
         if not size:
             continue
         if start < end or size > len(data) - start:
-            red(f'{label}: invalid GSFX4 stage bounds')
+            red(f'{label}: invalid {magic} stage bounds')
         end = start + size
         entries = glslc_shaders(data[start:end], f'{label}@{start:#x}')
         if len(entries) != 1 or entries[0][1] in stages:
-            red(f'{label}: invalid GSFX4 program stages')
+            red(f'{label}: invalid {magic} program stages')
         _, stage, ctl, code = entries[0]
         stages[stage] = (f'{label}#GLSLC@0x0#var', stage, ctl, code)
     if not stages:
-        red(f'{label}: empty GSFX4 program')
+        red(f'{label}: empty {magic} program')
     return list(stages.values())
 
 
@@ -4035,6 +4037,32 @@ def referenced_shader_copy(d, ctl, uses):
     return stage, ctl, d[k:k + size]
 
 
+def glacier_embedded(d, label):
+    """Glacier's quad vertex programs in main. The two code areas precede their
+    controls in reverse order. Verify each pairing at the loader call, which
+    takes code in x1, control in x2 and the control length in w3."""
+    built = None
+    for match in re.finditer(CTL_MAGIC + b'\xc9\0\0\0', d):
+        c = k = match.start()
+        pair = []
+        for _ in range(2):
+            if not nvn2_ctl(d[c:c + NVN2_KEY_CTL]): break
+            nc, nk = struct.unpack_from('<I16xI', d, c + 0x30)
+            if not NVN2_KEY_CTL <= nc <= 0xffff or c + nc > len(d) or not 0x80 <= nk <= k: break
+            k -= nk
+            ctl, code = d[c:c + nc], d[k:k + nk]
+            if nvn2_stage(ctl, code) != 'vs': break
+            if built is None: built = adrp_targets(d, 0, len(d))
+            size_arg = 0x52800003 | nc << 5  # mov w3, #nc
+            if not any(0 < q - p <= 16 and d[p] & 31 == 1 and d[q] & 31 == 2
+                       and q + 24 <= len(d) and size_arg in struct.unpack_from('<5I', d, q + 4)
+                       for p in built.get(k, ()) for q in built.get(c, ())): break
+            pair.append((f'{label}#RAW@{c:#x}', 'vs', ctl, code))
+            c += nc
+        if len(pair) == 2: return pair
+    return []
+
+
 def raw_shaders(d, label, known=()):
     """Control sections in main that are in no GLSLC output and no BNSH file: a shader compiled offline whose control section and code area the code hands to nvnShaderData itself (Advance Wars 1+2:
     Re-Boot Camp, Unity 2020.2 with Bink 2: the movie player's 32: 2 vertex, 22 pixel and 8 compute shaders; without them its movies drew white). Most are 0x20-byte records in data {code area
@@ -4304,7 +4332,7 @@ def frostbite_shaders(path, rel, ents, out):
         for off, stored, size, name in ents:
             label = f'/{rel}#{name}'
             sh = frostbite.nvn_shader(frostbite.read(d, off, stored, size, oodle))
-            if sh is None: print(f'[RED] {label}: a CompiledBytecode resource without a VNVN record; left out', flush=True); continue
+            if sh is None: print(f'[RED] {label}: a CompiledBytecode resource without a VNVN or 2NVN record; left out', flush=True); continue
             code, ctl = sh; st = glslc_stage(ctl, code)
             why = check(label, st, ctl, code) if st else 'no stage in the code area header'
             if why: print(f'[RED] {label}: {why}; left out', flush=True); continue
@@ -7067,6 +7095,9 @@ def scan_file_in(args):
             return rel, uniq_keys(found), var_pairs(found), {}
     with open(path, 'rb') as f:
         head = f.read(16)
+        if head[:5] == b'2KPR\x01' and ext.lower() == '.rpkg':
+            import rpkg
+            return rel, uniq_keys(rpkg.shaders(f, '/' + rel)), set(), {}
         if head[:8] == b'YCD\0\x08\0\0\0' and path.lower().endswith('.pak.yc'):
             from romfs import mmap
             with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
@@ -7812,6 +7843,8 @@ def main():
             try: common = unityfs.common_strings(img)
             except ValueError: common = None   # not a Unity game
         found = []; scan_blob(img, 'main' + ('@' + tag if tag else ''), found)
+        if b'.rpkg\0' in img:
+            found += glacier_embedded(img, 'main' + ('@' + tag if tag else ''))
         if visual_concepts.HEADER.search(img):
             found.extend(visual_concepts.embedded(img, 'main' + ('@' + tag if tag else ''), vc_oodle))
         found += glslc_shaders(img, 'main' + ('@' + tag if tag else ''), need=False)

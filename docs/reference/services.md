@@ -1883,6 +1883,13 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Fix:** `hle_offline.c` answers success with status 0 (idle). The offline host discards reports, so the upload queue is always empty.
 - **Found on:** [Nintendo Switch Sports](../../dm/games/0100D2F00D5C0000/README.md) 1.5.0 (SDK 13.3.4), with a won match replayed after the fix in [PR #2908](https://github.com/seedds/nxnative/pull/2908).
 
+### Socket allocator result at startup
+
+- **Symptom:** The game traps with `udf #0x8002` immediately after `nn::socket::SetAllocator` in `nnMain`.
+- **Cause:** The host declared the setter `void`, leaving the low word of the allocator pointer in the return register. The SDK returns a `Result`, and the caller treats any nonzero value as a failure.
+- **Fix:** Return `RES_OK` on the host's sessionless socket path. No guest BSD session uses the supplied allocator.
+- **Found on:** [HITMAN World of Assassination](../../dm/games/04006CC0223D2000/README.md), SDK 20.5.1.
+
 ### SDK 21 socket initialization and overloads
 
 - **Symptom:** `[RED] sf: the game connects to service bsd:u itself, which the host does not serve` (and bsd:s, bsd:a) at the game's first socket call, then the game's own abort: Star Fox's `vsocket.nintendo.cpp:148` logs `socket: 4` and stops. With only the connection cut, the game's HTTP thread aborted a few seconds in: its event loop's `poll` returned -1 with errno 14 (EFAULT), and the loop tolerates only EINTR (`main+0xbe2efc4`).
@@ -2562,6 +2569,14 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Check:** `make -C dm/host/tests GAME=<id> nfc` (plain, ASan/UBSan, and ThreadSanitizer, 157 checks): Horizon `Mount` returning `NFP_RES_WRONG_STATE` when already mounted, unmounted amiibo waiting indefinitely, tap expiry via `Mount` / `GetDeviceState` / `OpenApplicationArea` (both open and unopened/wrong ID) / `dm_amiibo_scan`, `Mount`/`Unmount` pairs not restarting the window, `area_dirty` deferral across `Flush` and `Unmount` discard, and real `dispatch_after_f` `DeactivateEvent` delivery with no guest NFP call.
 - **Open:** live Mac gameplay re-verification on Tears of the Kingdom 1.4.3 (confirming reaction to `NFP_RES_WRONG_STATE` on remount and 0.5 s tap lift) and Breath of the Wild 1.9.0 (confirming the 0.5 s hold window).
 - **Found on:** [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md#found-on-this-game) 1.4.3 and [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#found-on-this-game) 1.9.0 ([PR #3744](https://github.com/seedds/nxnative/pull/3744), reworked into the timed-tap design).
+
+### Final unlock during a Mac quit
+
+- **Symptom:** the game crashes during shutdown after logging `the game left the exit request handling section`. The process can still exit with status zero.
+- **Cause:** after message 4, the outermost `LeaveExitRequestHandlingSection` gives the system permission to terminate the process. Scheduling the AppKit reply and returning to guest code let the game continue teardown while the main thread was still terminating.
+- **Fix:** the Mac completion `quit_after_unlock` hands termination to AppKit and never returns to the guest. It runs only for the final unlock of a pending quit, outside the exit mutex. The timeout still schedules the same once-only reply from its worker and returns.
+- **Check:** a nested-lock AppKit test wrote and synced a file after the inner unlock. The original callback let the guest execute past the outer unlock. The new callback preserved the file and let AppKit finish without returning to the guest. Fast Fusion also handled message 4 and quit cleanly.
+- **Found on:** [EA SPORTS FC 26 on Switch 2](../../dm/games/0400C460219B2000/README.md#mac-testing).
 
 ### Exit request handling section (`MSG_EXIT` / `LockExit`)
 

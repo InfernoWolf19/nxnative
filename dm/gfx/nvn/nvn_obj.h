@@ -16,9 +16,9 @@
 typedef struct { uint32_t flags; } dev_builder_t;                       FITS(dev_builder_t, NVNdeviceBuilder);
 typedef struct { uint32_t magic, flags; _Atomic uint32_t origin, depth_mode; void *dbg_cb, *dbg_data; } dev_t_;  FITS(dev_t_, NVNdevice);
 
-// The memory sizes as the driver keeps them: 32-bit, 0 until set, with a flag each that a setter sets (hle_nvn.c, nvnQueueBuilderGet*MemorySize); the queue's own defaults apply at use
-enum { QB_CMD, QB_COMP, QB_CTL, QB_RT };
-typedef struct { NVNdevice *dev; uint32_t flags; uint32_t sz[4], flush; uint8_t set[4]; void *mem; uint64_t mem_sz; } queue_builder_t;
+// The memory sizes and flush threshold as the driver keeps them: 32-bit, 0 until set, with a flag each that a setter sets (hle_nvn.c, nvnQueueBuilderGet*MemorySize); the queue's own defaults apply at use
+enum { QB_CMD, QB_COMP, QB_CTL, QB_RT, QB_FLUSH, QB_COUNT };
+typedef struct { NVNdevice *dev; uint32_t flags; uint32_t sz[QB_COUNT]; uint8_t set[QB_COUNT]; void *mem; uint64_t mem_sz; } queue_builder_t;
 FITS(queue_builder_t, NVNqueueBuilder);
 typedef struct { uint32_t magic; NVNdevice *dev; uint64_t submits; int origin_ll; uint64_t serial; } queue_t;  FITS(queue_t, NVNqueue);
 
@@ -356,6 +356,7 @@ int mtl_link_ready_tick(int vsyncs);   // non-blocking readiness check matching 
 int mtl_link_ready_ticks(int ticks);   // the same in the display link's own ticks
 uint64_t mtl_link_drain_take_ns(void);   // nanoseconds those waits spent letting standing frames out of the present queue since the last call (nvn_link_drain.h)
 int mtl_link_rate(void);   // the display link's rate: 120, 60 or 30 Hz
+int mtl_link_screen_slow(int rate);   // 1 when the display's refresh rate is at most half of `rate` (e.g. a 30 Hz AirPlay TV for a 60 fps game): host clock paces, presentation shows the newest frame
 void mtl_link_mode_set(int mode);   // the display link's pacing mode (DM_PRESENT_LINK's values), applied at the next present
 double mtl_presented_time(uint64_t n);
 void mtl_frame_pacing_times(uint64_t n, uint64_t since, double *a, double *b);
